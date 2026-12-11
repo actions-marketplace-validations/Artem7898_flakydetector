@@ -1,7 +1,6 @@
-# 0.2.2 capability and acceptance matrix
+# FlakyDetector capability and acceptance matrix
 
-This file describes code in the candidate, not a statement that all external gates passed.
-Consult the archive-bound verification delivered beside the source ZIP. Synthetic examples
+Consult the linked GitHub Actions run and the verification report for the exact source ZIP. Synthetic examples
 cannot certify independent precision, calibrated confidence or production isolation.
 
 | Backlog | Implemented scope | Boundary / remaining acceptance |
@@ -11,7 +10,7 @@ cannot certify independent precision, calibrated confidence or production isolat
 | 003 privacy | Source-free defaults, redaction hooks, safe errors, confirmed expiring source exports | Best-effort secrets; exported files cannot be remotely erased |
 | 004 process/input | Killable resource-limited Linux child; bounded ZIP/path validation | Not a full FS/network sandbox; hardened container/ingress acceptance remains |
 | 005 Finding IR | Stable IDs, 23 rule IDs, evidence/limitations, fixture associations | Arbitrary rename/refactor identity not guaranteed |
-| 006 SARIF | Source-free 2.1.0 emitter and mandatory official-schema CI script | Official-schema download and actual GitHub ingestion must run |
+| 006 SARIF | Source-free 2.1.0 emitter and mandatory CI validation against the SHA-256-pinned OASIS Errata 01 schema | Actual GitHub ingestion remains a separate acceptance check |
 | 007 baseline | Trusted revision/scope, new/worsened/existing/resolved/inconclusive policy | Static waiver governance and automated long-lived baseline review are separate |
 | 008 consumer Action | Trusted analyzer isolation, trusted-base scan, summary/annotations/artifact/upload | Live consumer/fork/private-repository runs; no automatic PR-comment lifecycle |
 | 009 events | Versioned raw events, idempotency/conflicts, provenance components and HTTP ingest | Operator context not independent attestation; no arbitrary telemetry source trust |
@@ -26,10 +25,10 @@ cannot certify independent precision, calibrated confidence or production isolat
 | 018 corpus | Source/review/split validation and labeled synthetic regression examples | No independent reviewed production corpus, confidence intervals or new calibration |
 | 019 triage | Claim-level evidence/quotes/counterevidence/abstention, explicit provider calls | Quote presence is not semantic entailment; live-provider evaluation not certified |
 
-## Not done by shipping this code
+## External validation
 
-No stable release, PyPI upload, remote deployment, GitHub Code Scanning ingestion, new repository
-ruleset, historical-data relabeling, independent benchmark result or model training is performed.
-Documentation and CHANGELOG identify candidate behavior; old 0.2.0 reports stay historical.
+PyPI publication, remote deployment, live GitHub Code Scanning ingestion, historical-data relabeling,
+independent benchmarking and model training require separate evidence. The archived 0.2.0 reports
+document that version. See the [GitHub releases](https://github.com/Artem7898/flakydetector/releases) for published versions.
 The existing CI gate is extended, not disabled. A release with failed/missing required gates
 must not be merged by an administrator bypass.
