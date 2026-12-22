@@ -23,7 +23,7 @@ from flakydetector.rag import RagIndex, RagUnavailable
 
 def record(**overrides):
     return DatasetRecord(
-        provenance_version=3,
+        provenance_version=4,
         repo="example/repo",
         nodeid="test_a.py::test_a",
         source_hash="source",
@@ -328,7 +328,12 @@ def test_reviewed_train_features_equal_serving_and_clone_normalization():
             "source_code": 'import requests\ndef test_b():\n    requests.get("url2")\n',
         }
     )
-    samples_ = prepare_samples([first, second])
+    samples_ = prepare_samples(
+        [
+            row.model_copy(update={"snapshot_sha256": row.snapshot_fingerprint()})
+            for row in (first, second)
+        ]
+    )
     response = AnalyzeService().analyze({"test_a.py": first.source_code})
     test = response.results[0]
     served = FeatureExtractor().extract_from_patterns(

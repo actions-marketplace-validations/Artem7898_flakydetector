@@ -3,6 +3,92 @@
 Changes to FlakyDetector are recorded here. Entries describe implementation, not an
 accuracy benchmark or a guarantee that every release gate has passed.
 
+## [0.3.0] - Unreleased
+
+See the [upgrade guide](docs/MIGRATION_0.3.0.md) before reusing baselines, policy
+reports or training data. No release or tag has been published for this candidate.
+
+### Corrections after the follow-up review
+
+- Check the complete retained CI population and export in one read snapshot before assigning a study label.
+- Require a verified trial matrix and a comparable, later failure before reopening a repair. Match the curated evidence before changing the case index. Untimed trials remain readable for their original verdict.
+- Preserve the local assignments and conditions that feed test assertions during patch review.
+- Analyze Python loop headers and short-circuit paths. Rebuild baselines with rule set 3.3.0 and the existing fingerprint format 2.
+- Recognize JS and TS test callbacks with timeouts and options. Follow direct local calls and skip uncalled function bodies.
+
+### Opt-in modernization
+
+- Type-check all shipped scripts. Retain the verified ZIP, wheel and sdist.
+  Add a trusted-main attestation rehearsal and detached verification.
+- Import GitHub Actions job evidence with completeness tracking. Add advisory
+  changed-test repeats and a separate final-outcome JUnit import for GitLab and other CI.
+- Compute retry costs and first/final outcomes in a resumable SQLite projection,
+  available via CLI, a read-only ranking endpoint and the English/Russian dashboard.
+- Add recommendation-only quarantine review and separately enabled expiring
+  exceptions for recovered assertions. Queue Jira and Slack notifications explicitly.
+- Add a first-party unreviewed pilot, independent review and holdout tooling,
+  paired CI verification and a scoped verified-case index. No model is bundled.
+- Add a separate source-free SARIF adapter for explicit JS and TS test paths.
+  Existing Python baselines, manual quarantine and required test jobs are preserved.
+
+### Breaking changes and migration
+
+- Recreate reviewed baselines from their trusted revision. Fingerprint 2 replaces
+  version 1 across Python 3.12 and 3.13. Rule set 3.3.0 includes the updated matching semantics
+  and adds FD-TIME-003. Baselines need explicit ruleset and fingerprint versions
+  and matching versions for every finding, including those absent in the next scan.
+  Existing SARIF consumers may see one-time ID changes.
+- Pruning acts on the selected workspace and repository. Repeat deliberately for
+  other repositories. Explicit static thresholds require matching analysis. Missing
+  analysis now yields an inconclusive gate with exit 2.
+- Collect fresh training observations with provenance 4. Older comparison keys
+  could pool seeds, runner images and experiment treatments. Benchmark input
+  requires a verified snapshot digest and the recorded and requested run minima.
+  A confirmed cause remains optional. Review existing model suitability again.
+- Update UI and API together. React 19 and Vite 8 replace React 18 and Vite 7.
+  Use Node 22.12+ on the 22 line. Vite requires the configured UI port and
+  supports a local API port override. Refresh the Python environment from uv.lock.
+  The locked development suite now uses pytest 9.2.0.
+
+### Fixes
+
+- Keep strict XPASS failures and collection errors visible beside quarantined
+  failures. Count explicit phase errors and require attempt 1 for first-attempt
+  rates. Identify retries within one run, test, worker and invocation.
+- Preserve network and delay findings for delegating patches. Check chained
+  HTTP client constructors with the same transport rules as assigned clients.
+- Report the original and effective scan scope. A partial or unscoped analysis
+  yields exit 2 for a full static gate. Regenerate older JSON policy inputs.
+- Bind quarantine drafts to the exact target, keep controls on paged histories
+  and localize monitor verdicts, confidence levels and outcomes.
+
+- Scope SQLite retention and idempotency cleanup to one repository. Initialize WAL
+  before xdist worker startup and retry transient locks within bounded deadlines.
+- Track HTTP client bindings and transport scopes independently. Refine clock,
+  RNG, environment, shared fixture, resource, task, ordering and precision rules.
+  Align static file discovery with default pytest names and index source locations
+  and fixture associations once per file.
+- Filter runs before applying replay bounds. Stream offline JSONL imports atomically.
+  Include lifecycle data in CLI metrics and describe actual API errors in OpenAPI.
+- Distinguish affected tests from static and model signal counts. Clear stale views
+  after refresh errors and select the imported repository explicitly.
+
+### Additions
+
+- Local Git changed-only scans with conservative fallback, HTML, Markdown and JUnit
+  policy reports, pre-commit and GitLab integration, and trusted Python call rules.
+- Paged UTC call and event summaries for large histories. Russian and English UI,
+  light and dark modes, accessible upload feedback, daily charts and browser checks.
+- Per-rule synthetic controls and measurements, constant training feature reporting,
+  search and upgrade documentation, contributor guidance and review templates.
+- Locked plugin matrix, npm/uv caches, package and per-rule-module coverage gates,
+  rendered documentation link checks, lockfile change review, CycloneDX inventories
+  and optional BuildKit CA mounts.
+
+Analysis and feature schemas remain 3.0.0, SARIF 2.1.0, event schema 1, event
+provenance 4 and legacy ledger 3. No new calibrated model or independent estimate
+of production accuracy is included.
+
 ## [0.2.3] - 2026-12-09
 
 - Refresh the Python and Node dependency locks and the hashed Read the Docs export.
@@ -52,7 +138,7 @@ accuracy benchmark or a guarantee that every release gate has passed.
 - No independent corpus, calibrated model, encrypted source store, generalized Python data-flow,
   full multitenant sandbox or automatic deployment was produced.
 
-## [Unreleased]
+## [0.2.1rc1] - historical candidate
 
 ### Documentation
 

@@ -74,6 +74,11 @@ def parameter_names(node: Function, aliases: dict[str, str]) -> set[str]:
     return names
 
 
+def mock_default(value: ast.expr | None, aliases: dict[str, str]) -> bool:
+    """An omitted new argument and an explicit DEFAULT both ask patch to make a mock."""
+    return value is None or resolve(value, aliases) in {"unittest.mock.DEFAULT", "mock.DEFAULT"}
+
+
 def requested_fixtures(node: Function, aliases: dict[str, str]) -> tuple[str, ...]:
     params = parameter_names(node, aliases)
     names = [
@@ -89,8 +94,9 @@ def requested_fixtures(node: Function, aliases: dict[str, str]) -> tuple[str, ..
             if (
                 target
                 in {"patch", "unittest.mock.patch", "patch.object", "unittest.mock.patch.object"}
-                and len(dec.args) == arity
-                and (not any(k.arg == "new" for k in dec.keywords))
+                and argument(dec, 0, "target") is not None
+                and (arity == 1 or argument(dec, 1, "attribute") is not None)
+                and mock_default(argument(dec, arity, "new"), aliases)
             ):
                 injected += 1
     names = names[injected:]
@@ -105,3 +111,23 @@ def character_column(lines: list[str], line: int | None, byte_offset: int | None
     if line is None or byte_offset is None or (not 1 <= line <= len(lines)):
         return None
     return len(lines[line - 1].encode("utf-8")[:byte_offset].decode("utf-8")) + 1
+
+
+def argument(call: ast.Call, index: int, keyword: str) -> ast.expr | None:
+    """Retrieve a direct argument, leaving **kwargs and *args unresolved."""
+    if index < len(call.args):
+        return call.args[index]
+    return next((kw.value for kw in call.keywords if kw.arg == keyword), None)
+
+
+def opening_path(call: ast.Call, aliases: dict[str, str]) -> ast.Call | None:
+    """A syntactically resolved Path(...).open() receiver."""
+    if (
+        isinstance(call.func, ast.Attribute)
+        and call.func.attr == "open"
+        and isinstance(call.func.value, ast.Call)
+        and resolve(call.func.value.func, aliases)
+        in {"pathlib.Path", "pathlib.PosixPath", "pathlib.WindowsPath"}
+    ):
+        return call.func.value
+    return None

@@ -1,7 +1,7 @@
 # SARIF, trusted baselines and consumer GitHub Action
 
 The CLI supports `--format sarif`; text and JSON remain. SARIF is always source-free and represents
-the full scan, even when policy blocks only new/worsened findings. The report uses versioned
+the selected scope, even when policy blocks only new/worsened findings. The report uses versioned
 rules, safe repository-relative URIs, Unicode columns and stable FlakyDetector fingerprints.
 It does not invent `security-severity` for reliability smells or forge GitHub's
 `primaryLocationLineHash`. GitHub's upload action may add that line hash from the target checkout.
@@ -14,7 +14,11 @@ One shared-fixture location can have several test associations. Inline statement
 
 ## Baseline policy
 
-Baseline schema binds base revision, scan scope, rule version and fingerprint version.
+The baseline binds the base revision and scope to explicit ruleset and fingerprint versions.
+Every finding must carry the current fingerprint and the exact version of its built-in or
+custom rule, including findings absent from the new analysis. Rebuild after a version change.
+A narrowed scan cannot create or compare baselines. SARIF `scopeComplete` is false for
+a narrowed scan even if `executionSuccessful` is true.
 Use a reviewed base: the head PR cannot approve itself. New and worsened findings can fail CI;
 existing debt stays visible. A disappearance is resolved only after complete comparable analysis.
 Missing/corrupt/mismatched baseline or scanner failure is operational/inconclusive exit 2.
@@ -24,8 +28,8 @@ are invoked by the analyzer step.
 
 ## Consumer workflow example
 
-Replace the all-caps placeholder with the full reviewed **published** FlakyDetector commit SHA.
-Resolve the SHA from the [GitHub release](https://github.com/Artem7898/flakydetector/releases/tag/v0.2.3).
+Replace the placeholder with a full reviewed FlakyDetector commit SHA. See the
+[0.3.0 migration guide](MIGRATION_0.3.0.md) before switching identities or baselines.
 
 ```yaml
 name: Static test reliability

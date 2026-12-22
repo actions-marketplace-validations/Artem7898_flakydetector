@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 import sys
-import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import cast
@@ -35,14 +34,17 @@ KNOWN_INI = {
     "asyncio_default_fixture_loop_scope",
     "asyncio_default_test_loop_scope",
 }
-# Exclude ONLY recorder bookkeeping; all other CLI options are conservative split keys.
-RECORDER_OPTIONS = {
-    "flaky_trail_workspace",
+# Keep controlled inputs separate from generic config so monitors can compare
+# one experimental axis while the training export always uses the full key.
+CONTROLLED_OPTIONS = {
     "flaky_trail_image",
     "flaky_trail_seed_id",
     "flaky_trail_experiment",
     "flaky_trail_treatment_axis",
     "flaky_trail_treatment",
+}
+RECORDER_OPTIONS = {
+    "flaky_trail_workspace",
     "flaky_trail",
     "flaky_trail_db",
     "flaky_trail_repo",
@@ -84,16 +86,20 @@ def hash_value(value: object) -> str:
 def execution_snapshot(config: pytest.Config, order: list[str]) -> dict[str, JsonValue]:
     unavailable: list[JsonValue] = []
     ini: dict[str, JsonValue] = {}
-    # getini() returns effective values but does not enumerate configured keys.
-    # On pytest 9.1, enumerate them through the compatibility API without
-    # changing how the user's warning policy applies to test collection.
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            message=r"config\.inicfg is deprecated",
-            category=pytest.PytestDeprecationWarning,
-        )
-        configured_ini = set(config.inicfg)
+    # pytest 9 exposes effective values through getini(), but no public iterator
+    # over configured keys. Only enumerate keys here, never raw ConfigValue objects.
+    # 9.1 moved storage and deprecated the old proxy. Fail closed on layout changes.
+    state = cast(dict[str, object], vars(config))
+    raw = state.get("_inicfg", state.get("inicfg"))
+    configured_ini: set[str] = set()
+    if isinstance(raw, Mapping):
+        for key in cast(Mapping[object, object], raw):
+            if isinstance(key, str):
+                configured_ini.add(key)
+            else:
+                unavailable.append("ini:unknown_key")
+    else:
+        unavailable.append("ini:configured_keys")
     for name in sorted(KNOWN_INI | configured_ini):
         try:
             value: object = config.getini(name)
@@ -107,11 +113,13 @@ def execution_snapshot(config: pytest.Config, order: list[str]) -> dict[str, Jso
         except ValueError:
             unavailable.append(f"ini:{name}")
     options: dict[str, JsonValue] = {}
+    controls: dict[str, JsonValue] = {}
     for name, value in sorted(cast(dict[str, object], vars(config.option)).items()):
         if name in RECORDER_OPTIONS:
             continue
         try:
-            options[name] = hash_value(value)
+            target = controls if name in CONTROLLED_OPTIONS else options
+            target[name] = hash_value(value)
         except ValueError:
             unavailable.append(f"option:{name}")
     return {
@@ -120,6 +128,7 @@ def execution_snapshot(config: pytest.Config, order: list[str]) -> dict[str, Jso
         "unavailable_keys": unavailable,
         "effective_ini_hashes": ini,
         "effective_option_hashes": options,
+        "controlled_option_hashes": controls,
         "environment_hashes": {key: hash_value(os.environ.get(key)) for key in ENV_KEYS},
         "interpreter_warning_options_hash": hash_value(sys.warnoptions),
         "loaded_plugin_versions_hash": hash_value(

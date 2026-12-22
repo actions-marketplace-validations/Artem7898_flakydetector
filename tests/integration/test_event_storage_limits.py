@@ -35,18 +35,19 @@ def test_event_limit_applies_to_each_event_and_rolls_back_batch(tmp_path, monkey
     path = tmp_path / "ledger.db"
     db = EvidenceStore(path)
     first, second, _ = events()
-    monkeypatch.setattr(storage, "MAX_EVENT_BYTES", 1100)
-    second = event_with_metadata(second, "Résumé " * 100)
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "MAX_EVENT_BYTES", 1100)
+        second = event_with_metadata(second, "Résumé " * 100)
 
-    with pytest.raises(EventSizeLimit):
-        db.ingest([first, second], workspace="local")
-    assert db.page(workspace="local", repo="a/b") == ([], None)
+        with pytest.raises(EventSizeLimit):
+            db.ingest([first, second], workspace="local")
+        assert db.page(workspace="local", repo="a/b") == ([], None)
 
-    with new_client(path) as client:
-        response = client.post(
-            "/api/v1/events",
-            json={"events": [first.model_dump(mode="json"), second.model_dump(mode="json")]},
-        )
+        with new_client(path) as client:
+            response = client.post(
+                "/api/v1/events",
+                json={"events": [first.model_dump(mode="json"), second.model_dump(mode="json")]},
+            )
     assert response.status_code == 413
     assert db.page(workspace="local", repo="a/b") == ([], None)
 
@@ -81,19 +82,20 @@ def test_legacy_events_can_use_a_full_page_before_oversize_diagnostic(tmp_path, 
     legacy = event_with_metadata(legacy, "older recorder metadata " * 80)
     too_large = event_with_metadata(too_large, "older recorder metadata " * 200)
     db.ingest([small, legacy, too_large], workspace="local")
-    monkeypatch.setattr(storage, "MAX_EVENT_BYTES", 1100)
-    monkeypatch.setattr(storage, "MAX_EVENT_PAGE_BYTES", 3000)
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "MAX_EVENT_BYTES", 1100)
+        patch.setattr(storage, "MAX_EVENT_PAGE_BYTES", 3000)
 
-    page, cursor = db.page(workspace="local", repo="a/b")
-    assert page == [small]
-    assert cursor is not None
-    page, cursor = db.page(workspace="local", repo="a/b", cursor=cursor)
-    assert page == [legacy]
-    assert cursor is not None
-    with pytest.raises(EventSizeLimit, match="inspect the database offline"):
-        db.page(workspace="local", repo="a/b", cursor=cursor)
-    with new_client(path) as client:
-        response = client.get("/api/v1/events", params={"repo": "a/b", "cursor": cursor})
+        page, cursor = db.page(workspace="local", repo="a/b")
+        assert page == [small]
+        assert cursor is not None
+        page, cursor = db.page(workspace="local", repo="a/b", cursor=cursor)
+        assert page == [legacy]
+        assert cursor is not None
+        with pytest.raises(EventSizeLimit, match="inspect the database offline"):
+            db.page(workspace="local", repo="a/b", cursor=cursor)
+        with new_client(path) as client:
+            response = client.get("/api/v1/events", params={"repo": "a/b", "cursor": cursor})
     assert response.status_code == 413
     with db.connection() as connection:
         assert connection.execute("SELECT count(*) FROM execution_events").fetchone() == (3,)
@@ -116,8 +118,9 @@ def test_ledger_mode_is_established_before_sqlite_opens(
         assert stat.S_IMODE(path.stat().st_mode) == expected
         return connect(*args, **kwargs)
 
-    monkeypatch.setattr(sqlite3, "connect", check_mode)
-    store_type(path)
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", check_mode)
+        store_type(path)
     assert stat.S_IMODE(path.stat().st_mode) == expected
 
 
@@ -146,3 +149,28 @@ def test_lifecycle_decodes_only_rows_in_the_requested_repository(tmp_path, monke
 
     monkeypatch.setattr(LifecycleEvent, "model_validate_json", validate_scoped_row)
     assert store.list("local", event.repo) == (event,)
+
+
+def test_run_scope_is_applied_before_page_and_replay_limits(tmp_path, monkeypatch):
+    path = tmp_path / "filtered.db"
+    db = EvidenceStore(path)
+    db.ingest(events("failed") + events(run="second"), workspace="local")
+    monkeypatch.setattr(storage, "MAX_EVENT_PAGE_BYTES", 4000)
+    with new_client(path) as client:
+        params = {"repo": "a/b", "run_id": "second"}
+        first = client.get("/api/v1/events", params={**params, "limit": 1}).json()
+        second = client.get(
+            "/api/v1/events", params={**params, "cursor": first["next_cursor"]}
+        ).json()
+        assert [r["run_id"] for r in first["events"] + second["events"]] == ["second"] * 3
+        assert second["next_cursor"] is None
+        assert (
+            client.get("/api/v1/monitors", params=params).json()["attempts"][0]["run_id"]
+            == "second"
+        )
+        assert (
+            client.get("/api/v1/stats/a/b", params=params).json()["metrics"][
+                "first_attempt_failure_rate"
+            ]
+            == 0
+        )

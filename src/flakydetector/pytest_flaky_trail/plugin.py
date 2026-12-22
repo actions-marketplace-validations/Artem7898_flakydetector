@@ -19,12 +19,16 @@ import pytest
 from pluggy import Result
 
 from flakydetector.pytest_flaky_trail.context import execution_snapshot
-from flakydetector.pytest_flaky_trail.storage import TrailStorage
+from flakydetector.pytest_flaky_trail.storage import TrailStorage, is_strict_xpass
 from flakydetector.reporting.findings import digest
 from flakydetector.runtime.models import ExecutionEvent, Outcome, Provenance
 from flakydetector.runtime.store import EvidenceStore
 from flakydetector.security.privacy import redact
-from flakydetector.utils.provenance import environment_fingerprint, source_fingerprint
+from flakydetector.utils.provenance import (
+    PROVENANCE_VERSION,
+    environment_fingerprint,
+    source_fingerprint,
+)
 
 SESSION_KEY: pytest.StashKey[str] = pytest.StashKey()
 
@@ -66,6 +70,7 @@ class Recorder:
     repo: str = ""
     workspace: str = "local"
     sequence: int = 0
+    failed_reports: int = 0
     source_root: Path | None = None
 
     @pytest.hookimpl(trylast=True)
@@ -75,7 +80,9 @@ class Recorder:
         self.environment_hash = hashlib.sha256(
             (self.environment_hash + "\x00" + serialized).encode()
         ).hexdigest()
-        self.provenance_version = 3 if snapshot["comparable_under_recorded_context"] else 0
+        self.provenance_version = (
+            PROVENANCE_VERSION if snapshot["comparable_under_recorded_context"] else 0
+        )
         self.storage.save_execution_context(
             self.run_id,
             self.worker_id,
@@ -135,7 +142,7 @@ class Recorder:
                 {
                     k: v
                     for k, v in snapshot.items()
-                    if k not in {"collection_order", "collection_count"}
+                    if k not in {"collection_order", "collection_count", "controlled_option_hashes"}
                 },
             ),
             "collection": digest(snapshot["collection_order"]),
@@ -182,7 +189,8 @@ class Recorder:
             self.sequence += 1
             attempt = self.attempts.get(report.nodeid, 1)
             outcome = report.outcome
-            if outcome == "failed" and str(report.longrepr).startswith("[XPASS(strict)]"):
+            strict_xpass = is_strict_xpass(outcome, report.longrepr)
+            if strict_xpass:
                 outcome = "xpassed"
             file_hash = None
             if self.source_root is not None:
@@ -211,7 +219,7 @@ class Recorder:
                 ended_at=datetime.fromtimestamp(max(report.start, report.stop), UTC),
                 duration=max(0, report.duration),
                 expected=hasattr(report, "wasxfail"),
-                failure_kind=_report_failure_kind(report),
+                failure_kind="strict_xpass" if strict_xpass else _report_failure_kind(report),
                 traceback=redact(str(report.longrepr))[:8000]
                 if report.longrepr is not None
                 else None,
@@ -219,6 +227,8 @@ class Recorder:
                 source_file_hash=file_hash,
             )
             self.events.ingest([event], workspace=self.workspace)
+            if report.failed and not hasattr(report, "wasxfail"):
+                self.failed_reports += 1
 
     @pytest.hookimpl(hookwrapper=True, tryfirst=True)
     def pytest_runtest_makereport(
@@ -245,7 +255,10 @@ class Recorder:
             )
 
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
-        if exitstatus not in {2, 3, 4, 5} or self.events is None:
+        # pytest counts failed collection reports too. With
+        # --continue-on-collection-errors these share exit 1 with test failures.
+        missing_reports = exitstatus == 1 and session.testsfailed > self.failed_reports
+        if self.events is None or (exitstatus not in {2, 3, 4, 5} and not missing_reports):
             return
         now = datetime.now(UTC)
         provenance = self.event_provenance or Provenance(
@@ -266,7 +279,7 @@ class Recorder:
             started_at=now,
             ended_at=now,
             duration=0,
-            failure_kind="collection" if exitstatus in {2, 5} else "interrupted",
+            failure_kind="collection" if missing_reports or exitstatus in {2, 5} else "interrupted",
             provenance=provenance,
         )
         self.events.ingest([event], workspace=self.workspace)
@@ -321,11 +334,16 @@ def pytest_configure(config: pytest.Config) -> None:
         else os.environ.get("FLAKY_RUN_ID") or str(uuid4())
     )
     config.stash[SESSION_KEY] = session_id
+    # A test can change cwd until teardown, including while call reports are recorded.
+    ledger_path = Path(str(config.getoption("flaky_trail_db"))).resolve()
     if not worker and config.getoption("numprocesses", default=0):
+        # Initialize WAL and both schemas before local xdist workers open one file.
+        TrailStorage(ledger_path)
+        EvidenceStore(ledger_path)
         # Workers record reports; do not duplicate forwarded reports in the master.
         return
     root = Path(config.rootpath)
-    storage = TrailStorage(str(config.getoption("flaky_trail_db")))
+    storage = TrailStorage(ledger_path)
     extra_env = str(config.getoption("flaky_trail_env"))
     env_hash = hashlib.sha256((environment_fingerprint() + "\x00" + extra_env).encode()).hexdigest()
     repo = str(config.getoption("flaky_trail_repo") or root.resolve())
@@ -339,7 +357,7 @@ def pytest_configure(config: pytest.Config) -> None:
     config.pluginmanager.register(
         Recorder(
             storage=storage,
-            events=EvidenceStore(Path(str(config.getoption("flaky_trail_db")))),
+            events=EvidenceStore(ledger_path),
             session_id=session_id,
             repo=repo,
             source_root=root,

@@ -7,16 +7,21 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
+from flakydetector.analyzer.discovery import EXCLUDE as EXCLUDE
+from flakydetector.analyzer.discovery import selected
 from flakydetector.analyzer.fixture_parser import FixtureParser
+from flakydetector.analyzer.patches import apply_patch
+from flakydetector.analyzer.semantics import CLIENT_LOOKUPS, enrich_patterns
 from flakydetector.analyzer.syntax import (
     Function,
+    argument,
     character_column,
     dotted,
     imports,
+    opening_path,
     requested_fixtures,
     resolve,
     scope_nodes,
-    string_args,
 )
 from flakydetector.models.domain import (
     AnalysisDiagnostic,
@@ -54,7 +59,6 @@ NETWORK = {
     "urlopen",
     "socket.connect",
 }
-EXCLUDE = {".git", ".venv", "venv", "__pycache__", "node_modules", "dist", "build"}
 
 
 @dataclass(slots=True, kw_only=True)
@@ -75,6 +79,7 @@ class FlakyPatternVisitor(ast.NodeVisitor):
         self.path = path
         self.lines = source.splitlines()
         self.matches: list[ASTPattern] = []
+        self.client_patches: dict[ast.Attribute, set[str]] = {}
         self.tests: list[TestDefinition] = []
         self.scopes = [Scope(name="", aliases=imports(tree))]
         # A from-import binds a callable in this module; patching the source module
@@ -205,8 +210,8 @@ class FlakyPatternVisitor(ast.NodeVisitor):
                 for alias in child.names
             },
         )
-        for dec in node.decorator_list:
-            scope.mocks.update(self._patch_targets(dec))
+        for dec in reversed(node.decorator_list):
+            apply_patch(dec, parent.aliases, scope.mocks)
         is_fixture = any(
             (
                 resolve(dec.func if isinstance(dec, ast.Call) else dec, parent.aliases)
@@ -268,41 +273,32 @@ class FlakyPatternVisitor(ast.NodeVisitor):
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self._function(node)
 
-    def _patch_targets(self, node: ast.AST) -> set[str]:
-        if not isinstance(node, ast.Call):
-            return set()
-        name = resolve(node.func, self.current.aliases)
-        if name in {"patch", "unittest.mock.patch", "mock.patch", "mocker.patch"}:
-            return set(string_args(node)[:1])
-        if (
-            name in {"patch.object", "unittest.mock.patch.object", "mock.patch.object"}
-            and len(node.args) >= 2
-        ):
-            target, attr = node.args[:2]
-            if isinstance(attr, ast.Constant) and isinstance(attr.value, str):
-                return {f"{resolve(target, self.current.aliases)}.{attr.value}"}
-        return set()
+    def _opens_file(self, node: ast.Call) -> bool:
+        return (
+            resolve(node.func, self.current.aliases) in {"open", "builtins.open"}
+            or opening_path(node, self.current.aliases) is not None
+        )
 
     def _with(self, node: ast.With | ast.AsyncWith) -> None:
         old_mocks = self.current.mocks.copy()
         old_protected = self.protected_open.copy()
         for item in node.items:
-            self.current.mocks.update(self._patch_targets(item.context_expr))
             expr = item.context_expr
             if isinstance(expr, ast.Call):
                 name = resolve(expr.func, self.current.aliases)
-                if name in {"open", "builtins.open"}:
+                if self._opens_file(expr):
                     self.protected_open.add(id(expr))
                 elif name in {"contextlib.closing", "closing"}:
                     self.protected_open.update(
                         (
                             id(n)
                             for n in ast.walk(expr)
-                            if isinstance(n, ast.Call)
-                            and resolve(n.func, self.current.aliases) in {"open", "builtins.open"}
+                            if isinstance(n, ast.Call) and self._opens_file(n)
                         ),
                     )
             self.visit(item.context_expr)
+            # Arguments such as return_value are evaluated before entering the patch.
+            apply_patch(item.context_expr, self.current.aliases, self.current.mocks)
         self._block(node.body)
         self.current.mocks = old_mocks
         self.protected_open = old_protected
@@ -374,18 +370,62 @@ class FlakyPatternVisitor(ast.NodeVisitor):
         self.generic_visit(node)
         self.current.mocks.intersection_update(before)
 
-    def visit_While(self, node: ast.While) -> None:
-        self.visit(node.test)
+    def _loop_body(self, node: ast.While | ast.For | ast.AsyncFor) -> None:
         before = self.current.mocks.copy()
-        if not (isinstance(node.test, ast.Constant) and (not node.test.value)):
-            self._block(node.body)
+        start = len(self.matches)
+        self._block(node.body)
+        # Reuse reachable unmocked waits so both rules agree on zero sleeps and dead code.
+        if self.current.name and any(
+            p.pattern_type in {"time_sleep", "async_sleep"}
+            and p.location.function_name == self.current.name
+            for p in self.matches[start:]
+        ):
+            self.add(
+                node,
+                "fixed_sleep_polling",
+                C.TIMING_DEPENDENCY,
+                S.MEDIUM,
+                "Polling loop contains time-based waiting; completion budget is not established",
+                0.8,
+                "Wait for a condition with a monotonic deadline and retain timeout diagnostics",
+            )
         self.current.mocks.intersection_update(before)
         self._block(node.orelse)
 
+    def _clock_comparison(self, expr: ast.expr) -> bool:
+        if isinstance(expr, ast.BoolOp):
+            return any(self._clock_comparison(value) for value in expr.values)
+        if not isinstance(expr, ast.Compare):
+            return False
+        for node in scope_nodes(expr):
+            if isinstance(node, ast.Call):
+                name = resolve(node.func, self.current.aliases)
+                if name in {"time.time", "time.time_ns"} and not self._mock_applies(
+                    node.func, name
+                ):
+                    return True
+        return False
+
+    def visit_While(self, node: ast.While) -> None:
+        self.visit(node.test)
+        if isinstance(node.test, ast.Constant) and not node.test.value:
+            self._block(node.orelse)
+            return
+        if self.current.name and self._clock_comparison(node.test):
+            self.add(
+                node.test,
+                "wall_clock_polling",
+                C.TIMING_DEPENDENCY,
+                S.MEDIUM,
+                "The loop condition compares a wall clock that can jump during execution",
+                0.8,
+                "For elapsed time, compute and check the deadline with the same monotonic clock",
+            )
+        self._loop_body(node)
+
     def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
-        before = self.current.mocks.copy()
-        self.generic_visit(node)
-        self.current.mocks.intersection_update(before)
+        self.visit(node.iter)
+        self._loop_body(node)
 
     def visit_Match(self, node: ast.Match) -> None:
         self.visit(node.subject)
@@ -409,16 +449,30 @@ class FlakyPatternVisitor(ast.NodeVisitor):
                 return f"{self.module_name}.{function.id}" in self.current.mocks
         return origin in self.current.mocks
 
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        # The semantic pass resolves client types. Keep only the relevant patches
+        # active at this precise lookup, including branches and nested contexts.
+        if self.current.mocks and (active := self.current.mocks & CLIENT_LOOKUPS):
+            self.client_patches[node] = active
+        self.generic_visit(node)
+
     def visit_Call(self, node: ast.Call) -> None:
         name = resolve(node.func, self.current.aliases)
         raw_name = dotted(node.func)
         if (
-            raw_name in {"monkeypatch.setattr", "mocker.patch"}
+            raw_name in {"monkeypatch.setattr", "mocker.patch", "mocker.patch.object"}
             and raw_name.split(".")[0] in self.current.locals
         ):
             name = raw_name
         if self.current.name:
             if name in {"time.sleep", "asyncio.sleep"}:
+                delay = argument(node, 0, "delay")
+                yields_control = (
+                    name == "asyncio.sleep" and isinstance(delay, ast.Constant) and delay.value == 0
+                )
+                if yields_control or self._mock_applies(node.func, name):
+                    self.generic_visit(node)
+                    return
                 self.add(
                     node,
                     "async_sleep" if name == "asyncio.sleep" else "time_sleep",
@@ -469,7 +523,7 @@ class FlakyPatternVisitor(ast.NodeVisitor):
                     0.9,
                     "Inject a clock or freeze time",
                 )
-            elif name in {"open", "builtins.open"} and id(node) not in self.protected_open:
+            elif self._opens_file(node) and id(node) not in self.protected_open:
                 self.add(
                     node,
                     "file_without_context",
@@ -499,10 +553,12 @@ class FlakyPatternVisitor(ast.NodeVisitor):
                     )
             if raw_name in {"monkeypatch.undo", "mocker.stopall"}:
                 self.current.mocks.clear()
-            if name in {"monkeypatch.setattr", "mocker.patch"}:
-                if name == "mocker.patch":
-                    self.current.mocks.update(string_args(node)[:1])
-                elif (
+            if name in {"mocker.patch", "mocker.patch.object"}:
+                self.generic_visit(node)
+                apply_patch(node, self.current.aliases, self.current.mocks)
+                return
+            if name == "monkeypatch.setattr":
+                if (
                     node.args
                     and isinstance(node.args[0], ast.Constant)
                     and isinstance(node.args[0].value, str)
@@ -517,6 +573,19 @@ class FlakyPatternVisitor(ast.NodeVisitor):
                         f"{resolve(node.args[0], self.current.aliases)}.{node.args[1].value}",
                     )
         self.generic_visit(node)
+
+    def _known_set(self, expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Name):
+            for scope in reversed(self.scopes):
+                if expr.id in scope.sets:
+                    return True
+                if expr.id in scope.locals:
+                    return False
+        return isinstance(expr, (ast.Set, ast.SetComp)) or (
+            isinstance(expr, ast.Call)
+            and resolve(expr.func, self.current.aliases)
+            in {"set", "frozenset", "builtins.set", "builtins.frozenset"}
+        )
 
     def _assignment(self, node: ast.Assign | ast.AnnAssign | ast.AugAssign) -> None:
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -543,14 +612,13 @@ class FlakyPatternVisitor(ast.NodeVisitor):
                     )
             if (
                 isinstance(target, ast.Name)
-                and isinstance(node.value, (ast.Set, ast.SetComp))
-                or (
-                    isinstance(target, ast.Name)
-                    and isinstance(node.value, ast.Call)
-                    and (resolve(node.value.func, self.current.aliases) == "set")
-                )
+                and node.value is not None
+                and not isinstance(node, ast.AugAssign)
             ):
-                self.current.sets.add(target.id)
+                if self._known_set(node.value):
+                    self.current.sets.add(target.id)
+                else:
+                    self.current.sets.discard(target.id)
         self.generic_visit(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -563,11 +631,7 @@ class FlakyPatternVisitor(ast.NodeVisitor):
         self._assignment(node)
 
     def visit_For(self, node: ast.For) -> None:
-        if (
-            self.current.name
-            and isinstance(node.iter, ast.Name)
-            and any(node.iter.id in s.sets for s in self.scopes)
-        ):
+        if self.current.name and self._known_set(node.iter):
             self.add(
                 node,
                 "dict_iteration",
@@ -577,23 +641,30 @@ class FlakyPatternVisitor(ast.NodeVisitor):
                 0.65,
                 "Sort only when order is part of the assertion",
             )
-        before = self.current.mocks.copy()
         self.visit(node.iter)
-        self._block(node.body)
-        self.current.mocks.intersection_update(before)
-        self._block(node.orelse)
+        self._loop_body(node)
+
+    def _exact_float_comparison(self, node: ast.Compare) -> bool:
+        left = node.left
+        for op, right in zip(node.ops, node.comparators, strict=True):
+            operands = (left, right)
+            if (
+                isinstance(op, (ast.Eq, ast.NotEq))
+                and any(
+                    isinstance(n, ast.Constant) and isinstance(n.value, float) for n in operands
+                )
+                and not any(
+                    isinstance(n, ast.Call)
+                    and resolve(n.func, self.current.aliases) == "pytest.approx"
+                    for n in operands
+                )
+            ):
+                return True
+            left = right
+        return False
 
     def visit_Compare(self, node: ast.Compare) -> None:
-        if (
-            self.current.name
-            and any(isinstance(op, (ast.Eq, ast.NotEq)) for op in node.ops)
-            and any(
-                (
-                    isinstance(n, ast.Constant) and isinstance(n.value, float)
-                    for n in [node.left, *node.comparators]
-                ),
-            )
-        ):
+        if self.current.name and self._exact_float_comparison(node):
             self.add(
                 node,
                 "float_equality",
@@ -606,25 +677,30 @@ class FlakyPatternVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Assert(self, node: ast.Assert) -> None:
+        insensitive = {
+            fn.args[0]
+            for fn in ast.walk(node.test)
+            if isinstance(fn, ast.Call)
+            and fn.args
+            and resolve(fn.func, self.current.aliases) in {"len", "sorted", "set", "frozenset"}
+        }
         for child in ast.walk(node.test):
             if (
                 isinstance(child, ast.Call)
+                and child not in insensitive
                 and resolve(child.func, self.current.aliases) in {"list", "tuple"}
                 and child.args
+                and self._known_set(child.args[0])
             ):
-                arg = child.args[0]
-                if isinstance(arg, ast.Set) or (
-                    isinstance(arg, ast.Call) and resolve(arg.func, self.current.aliases) == "set"
-                ):
-                    self.add(
-                        child,
-                        "set_in_assertion",
-                        C.NON_DETERMINISTIC_ORDER,
-                        S.MEDIUM,
-                        "Unordered set converted to an ordered assertion value",
-                        0.8,
-                        "Compare sets or explicitly sort",
-                    )
+                self.add(
+                    child,
+                    "set_in_assertion",
+                    C.NON_DETERMINISTIC_ORDER,
+                    S.MEDIUM,
+                    "Unordered set converted to an ordered assertion value",
+                    0.8,
+                    "Compare sets or explicitly sort",
+                )
         self.generic_visit(node)
 
 
@@ -651,9 +727,9 @@ class ASTAnalyzer:
                 return failure("ast_too_large", "AST exceeds the configured node limit")
             visitor = FlakyPatternVisitor(tree, source, file_path)
             visitor.visit(tree)
-            from flakydetector.analyzer.semantics import enrich_patterns
-
-            visitor.matches = enrich_patterns(tree, source, file_path, visitor.matches)
+            visitor.matches = enrich_patterns(
+                tree, source, file_path, visitor.matches, visitor.client_patches
+            )
             fixtures = FixtureParser().parse_tree(tree, file_path)
         except SyntaxError as exc:
             return failure("syntax_error", exc.msg, exc.lineno)
@@ -684,16 +760,22 @@ class ASTAnalyzer:
             )
 
     def analyze_directory(
-        self, directory: Path, pattern: str = "**/test_*.py", exclude: set[str] | None = None
+        self, directory: Path, pattern: str | None = None, exclude: set[str] | None = None
     ) -> dict[str, SourceAnalysis]:
+        """Use CLI discovery by default. An explicit glob replaces only the naming convention."""
         if not directory.is_dir():
             raise ValueError(f"Not a directory: {directory}")
         excluded = EXCLUDE if exclude is None else exclude
         return {
             str(p): self.analyze_file(p)
-            for p in sorted(directory.glob(pattern))
+            for p in sorted(directory.glob(pattern if pattern is not None else "**/*.py"))
             if not p.is_symlink()
-            and (not any(x in excluded for x in p.relative_to(directory).parts))
+            and p.is_file()
+            and (
+                selected(p.relative_to(directory), excluded)
+                if pattern is None
+                else not any(x in excluded for x in p.relative_to(directory).parts)
+            )
         }
 
     @staticmethod

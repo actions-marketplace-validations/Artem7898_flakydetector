@@ -64,7 +64,7 @@ def wait_for_ready(
                 timeout=min(10.0, remaining),
             ),
         )
-        if not isinstance(state, dict) or state.get("Running") is not True:
+        if not isinstance(state, dict) or "Running" not in state or state["Running"] is not True:
             raise RuntimeError(f"Container exited before readiness: {state}")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -85,6 +85,15 @@ def wait_for_ready(
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(interval, remaining))
+
+
+def build_command(tag: str) -> list[str]:
+    args = ["docker", "build", "--tag", tag]
+    if ca := os.getenv("FLAKY_BUILD_CA_FILE"):
+        if not Path(ca).is_file():
+            raise ValueError("FLAKY_BUILD_CA_FILE must point to a PEM bundle")
+        args.extend(["--secret", f"id=ca,src={Path(ca).resolve()}"])
+    return [*args, "."]
 
 
 def main() -> None:
@@ -117,7 +126,7 @@ def main() -> None:
                 path.write_bytes(content)
             report["stage"] = "build"
             run(
-                ["docker", "build", "--tag", tag, "."],
+                build_command(tag),
                 cwd=root,
                 timeout=1200,
                 log_path=args.report.with_suffix(".build.log"),
